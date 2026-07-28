@@ -2,18 +2,28 @@ import sys
 import subprocess
 import os
 import json
+import platform
+from datetime import datetime
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
-                             QHBoxLayout, QToolBar, QListWidget, QTableWidget,
-                             QTableWidgetItem, QSplitter, QLabel, QFrame, QSizePolicy, QDialog,
-                             QLineEdit, QPushButton, QFileDialog, QMessageBox,
-                             QHeaderView, QRadioButton, QButtonGroup, QStackedWidget,
-                             QStyledItemDelegate, QProgressDialog, QMenu, QToolButton,
-                             QAbstractItemView)
-from PyQt6.QtGui import QAction, QPainter, QColor, QPen, QBrush
+                             QHBoxLayout, QToolBar, QListWidget, QListWidgetItem,
+                             QTableWidget, QTableWidgetItem, QSplitter, QLabel,
+                             QFrame, QSizePolicy, QDialog, QLineEdit, QPushButton,
+                             QFileDialog, QMessageBox, QHeaderView, QRadioButton,
+                             QButtonGroup, QStackedWidget, QStyledItemDelegate,
+                             QProgressDialog, QMenu, QToolButton, QAbstractItemView,
+                             QTextEdit)
+from PyQt6.QtGui import QAction, QPainter, QColor, QPen, QBrush, QFont
 from PyQt6.QtCore import Qt, QSize, QRectF
 
 CONFIG_DIR = os.path.expanduser("~/.config/caytree")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+
+# Stili predefiniti in palette scura
+STYLE_BASE_LIST = "background-color: #141414; color: #FFFFFF;"
+STYLE_ACTIVE_LIST = "background-color: #212121; color: #FFFFFF; border: 1px solid #333333;"
+
+STYLE_BASE_TABLE = "background-color: #141414; color: #FFFFFF; gridline-color: #2a2a2a;"
+STYLE_ACTIVE_TABLE = "background-color: #212121; color: #FFFFFF; gridline-color: #333333; border: 1px solid #333333;"
 
 def load_config():
     if os.path.exists(CONFIG_FILE):
@@ -21,8 +31,8 @@ def load_config():
             with open(CONFIG_FILE, "r") as f:
                 return json.load(f)
         except Exception:
-            return {"repos": []}
-    return {"repos": []}
+            return {"repos": [], "last_repo": "", "toolbar_area": Qt.ToolBarArea.TopToolBarArea.value}
+    return {"repos": [], "last_repo": "", "toolbar_area": Qt.ToolBarArea.TopToolBarArea.value}
 
 def save_config(data):
     os.makedirs(CONFIG_DIR, exist_ok=True)
@@ -34,7 +44,6 @@ def save_config(data):
 
 
 class NumericTableWidgetItem(QTableWidgetItem):
-    """Permette l'ordinamento numerico basato sul timestamp per la colonna Date."""
     def __lt__(self, other):
         val_self = self.data(Qt.ItemDataRole.UserRole)
         val_other = other.data(Qt.ItemDataRole.UserRole)
@@ -52,6 +61,7 @@ class CommitGraphDelegate(QStyledItemDelegate):
     def paint(self, painter: QPainter, option, index):
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setClipRect(option.rect)
 
         raw_graph_data = index.data(Qt.ItemDataRole.UserRole)
         if not raw_graph_data:
@@ -68,17 +78,18 @@ class CommitGraphDelegate(QStyledItemDelegate):
         col_idx = max(0, lines.find("*")) if has_node else 0
 
         color = self.COLORS[col_idx % len(self.COLORS)]
-
         painter.setPen(QPen(color, 2))
-        painter.drawLine(int(rect.left() + col_idx * col_width + col_width / 2), int(rect.top()),
-                         int(rect.left() + col_idx * col_width + col_width / 2), int(rect.bottom()))
+        
+        line_x = rect.left() + col_idx * col_width + col_width / 2
+        if line_x < rect.right():
+            painter.drawLine(int(line_x), int(rect.top()),
+                             int(line_x), int(rect.bottom()))
 
-        if has_node:
+        if has_node and line_x < rect.right():
             radius = 4
-            cx = rect.left() + col_idx * col_width + col_width / 2
             painter.setBrush(QBrush(color))
             painter.setPen(QPen(Qt.GlobalColor.white, 1.5))
-            painter.drawEllipse(QRectF(cx - radius, center_y - radius, radius * 2, radius * 2))
+            painter.drawEllipse(QRectF(line_x - radius, center_y - radius, radius * 2, radius * 2))
 
         painter.restore()
 
@@ -124,7 +135,6 @@ class CloneDialog(QDialog):
 
         self.auth_stack = QStackedWidget()
 
-        # HTTPS
         page_https = QWidget()
         layout_https = QVBoxLayout()
         layout_https.setContentsMargins(0, 0, 0, 0)
@@ -140,7 +150,6 @@ class CloneDialog(QDialog):
         layout_https.addWidget(self.pass_input)
         page_https.setLayout(layout_https)
 
-        # SSH
         page_ssh = QWidget()
         layout_ssh = QVBoxLayout()
         layout_ssh.setContentsMargins(0, 0, 0, 0)
@@ -228,10 +237,22 @@ class CayTree(QMainWindow):
         self.init_main_body()
         self.statusBar().showMessage("Pronto")
 
+        saved_area = self.config.get("toolbar_area", Qt.ToolBarArea.TopToolBarArea.value)
+        self.addToolBar(Qt.ToolBarArea(saved_area), self.toolbar)
+
+        last_repo = self.config.get("last_repo", "")
+        if last_repo and os.path.exists(last_repo):
+            self.open_local_repository(last_repo, silent_init=True)
+
     def init_toolbar(self):
-        toolbar = QToolBar("Main Toolbar")
-        toolbar.setIconSize(QSize(24, 24))
-        self.addToolBar(toolbar)
+        self.toolbar = QToolBar("Main Toolbar")
+        self.toolbar.setObjectName("MainToolBar")
+        self.toolbar.setIconSize(QSize(24, 24))
+        self.toolbar.setMovable(True)
+        self.toolbar.setAllowedAreas(
+            Qt.ToolBarArea.LeftToolBarArea | Qt.ToolBarArea.TopToolBarArea |
+            Qt.ToolBarArea.RightToolBarArea | Qt.ToolBarArea.BottomToolBarArea
+        )
 
         self.btn_clone_tool = QToolButton(self)
         self.btn_clone_tool.setText("Clone / Open")
@@ -242,28 +263,62 @@ class CayTree(QMainWindow):
         self.btn_clone_tool.setMenu(self.menu_recent_repos)
         self.update_recent_repos_menu()
 
-        toolbar.addWidget(self.btn_clone_tool)
-        toolbar.addSeparator()
+        self.toolbar.addWidget(self.btn_clone_tool)
+        self.toolbar.addSeparator()
 
         action_pull = QAction("Pull", self)
         action_pull.triggered.connect(self.execute_git_pull)
-        toolbar.addAction(action_pull)
+        self.toolbar.addAction(action_pull)
 
-        toolbar.addAction(QAction("Commit", self))
-        toolbar.addAction(QAction("Push", self))
-        toolbar.addSeparator()
+        action_push = QAction("Push", self)
+        action_push.triggered.connect(self.execute_git_push)
+        self.toolbar.addAction(action_push)
 
-        toolbar.addAction(QAction("Branch", self))
-        toolbar.addAction(QAction("Merge", self))
-        toolbar.addAction(QAction("Stash", self))
+        action_fetch = QAction("Fetch", self)
+        action_fetch.triggered.connect(self.execute_git_fetch)
+        self.toolbar.addAction(action_fetch)
 
-        spacer = QWidget()
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        toolbar.addWidget(spacer)
+        action_branch = QAction("Branch", self)
+        self.toolbar.addAction(action_branch)
 
-        toolbar.addAction(QAction("Trova in File Manager", self))
-        toolbar.addAction(QAction("Terminale", self))
-        toolbar.addAction(QAction("Impostazioni", self))
+        action_merge = QAction("Merge", self)
+        self.toolbar.addAction(action_merge)
+
+        action_stash = QAction("Stash", self)
+        self.toolbar.addAction(action_stash)
+
+        self.toolbar.addSeparator()
+
+        action_filemanager = QAction("Trova in File Manager", self)
+        action_filemanager.triggered.connect(self.open_file_manager)
+        self.toolbar.addAction(action_filemanager)
+
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.toolbar)
+
+    def log_message(self, text, is_error=False):
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        prefix = "[ERR]" if is_error else "[INFO]"
+        self.log_console.append(f"[{now_str}] {prefix} {text}")
+        self.log_console.verticalScrollBar().setValue(self.log_console.verticalScrollBar().maximum())
+
+    def log_git_command(self, cmd, stdout="", stderr=""):
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        cmd_str = " ".join(cmd) if isinstance(cmd, list) else cmd
+        self.log_console.append(f"[{now_str}] $ {cmd_str}")
+        if stdout and stdout.strip():
+            self.log_console.append(stdout.strip())
+        if stderr and stderr.strip():
+            self.log_console.append(f"[ERR] {stderr.strip()}")
+        self.log_console.append("")
+        self.log_console.verticalScrollBar().setValue(self.log_console.verticalScrollBar().maximum())
+
+    def run_git_process(self, cmd, cwd=None, env=None, check=True, log_output=True):
+        if cwd is None:
+            cwd = self.current_repo_path
+        res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=check, env=env)
+        if log_output:
+            self.log_git_command(cmd, res.stdout, res.stderr)
+        return res
 
     def update_recent_repos_menu(self):
         self.menu_recent_repos.clear()
@@ -283,8 +338,10 @@ class CayTree(QMainWindow):
                     self.menu_recent_repos.addAction(action)
 
     def init_main_body(self):
-        splitter_main = QSplitter(Qt.Orientation.Horizontal)
-        self.setCentralWidget(splitter_main)
+        splitter_v = QSplitter(Qt.Orientation.Vertical)
+        self.setCentralWidget(splitter_v)
+
+        splitter_h = QSplitter(Qt.Orientation.Horizontal)
 
         panel_left = QFrame()
         panel_left.setFrameShape(QFrame.Shape.StyledPanel)
@@ -292,27 +349,46 @@ class CayTree(QMainWindow):
         panel_left.setLayout(layout_left)
 
         self.list_workspace = QListWidget()
-        self.list_workspace.addItems(["File status", "History", "Search"])
-        
-        self.list_branches = QListWidget()
-        self.list_branches.itemClicked.connect(self.on_branch_selected)
+        self.list_workspace.addItems(["File status", "History"])
+
+        self.search_remotes_input = QLineEdit()
+        self.search_remotes_input.setPlaceholderText("Cerca remote...")
+        self.search_remotes_input.setClearButtonEnabled(True)
+        self.search_remotes_input.textChanged.connect(self.on_search_remotes_changed)
 
         self.list_remotes = QListWidget()
+        self.list_remotes.setStyleSheet(STYLE_BASE_LIST)
+        self.list_remotes.itemDoubleClicked.connect(self.on_branch_double_clicked)
 
         layout_left.addWidget(QLabel("WORKSPACE"))
         layout_left.addWidget(self.list_workspace)
 
-        layout_left.addWidget(QLabel("BRANCHES"))
-        layout_left.addWidget(self.list_branches)
-
         layout_left.addWidget(QLabel("REMOTES"))
+        layout_left.addWidget(self.search_remotes_input)
         layout_left.addWidget(self.list_remotes)
 
-        layout_left.addStretch()
-        splitter_main.addWidget(panel_left)
+        splitter_h.addWidget(panel_left)
+        splitter_h.addWidget(self.init_central_area())
+        splitter_h.setSizes([280, 920])
 
-        splitter_main.addWidget(self.init_central_area())
-        splitter_main.setSizes([240, 960])
+        panel_bottom = QFrame()
+        layout_bottom = QVBoxLayout()
+        layout_bottom.setContentsMargins(4, 4, 4, 4)
+        panel_bottom.setLayout(layout_bottom)
+
+        lbl_log = QLabel("LOG GIT")
+        lbl_log.setStyleSheet("font-weight: bold;")
+        layout_bottom.addWidget(lbl_log)
+
+        self.log_console = QTextEdit()
+        self.log_console.setReadOnly(True)
+        self.log_console.setStyleSheet("background-color: black; color: #00FF00; font-family: monospace; font-size: 11px;")
+        layout_bottom.addWidget(self.log_console)
+
+        splitter_v.addWidget(splitter_h)
+        splitter_v.addWidget(panel_bottom)
+        
+        splitter_v.setSizes([650, 150])
 
     def init_central_area(self):
         container_center = QWidget()
@@ -326,8 +402,9 @@ class CayTree(QMainWindow):
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Cerca per commit, autore o descrizione...")
-        self.search_input.textChanged.connect(self.filter_commits)
-        
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.textChanged.connect(self.on_search_commits_changed)
+
         layout_filters.addWidget(QLabel("Cerca:"))
         layout_filters.addWidget(self.search_input)
         layout_filters.addSpacing(20)
@@ -337,6 +414,7 @@ class CayTree(QMainWindow):
         layout_center.addWidget(widget_filters)
 
         self.table_commits = QTableWidget()
+        self.table_commits.setStyleSheet(STYLE_BASE_TABLE)
         self.table_commits.setColumnCount(5)
         self.table_commits.setHorizontalHeaderLabels(["Graph", "Commit", "Author", "Description", "Date"])
         self.table_commits.setRowCount(0)
@@ -352,7 +430,7 @@ class CayTree(QMainWindow):
         for i in range(5):
             header.setSectionResizeMode(i, QHeaderView.ResizeMode.Interactive)
 
-        self.table_commits.setColumnWidth(0, 100)
+        self.table_commits.setColumnWidth(0, 110)
         self.table_commits.setColumnWidth(1, 90)
         self.table_commits.setColumnWidth(2, 160)
         self.table_commits.setColumnWidth(3, 450)
@@ -361,40 +439,95 @@ class CayTree(QMainWindow):
         layout_center.addWidget(self.table_commits)
         return container_center
 
+    def on_search_remotes_changed(self, text):
+        active = bool(text.strip())
+        self.list_remotes.setStyleSheet(STYLE_ACTIVE_LIST if active else STYLE_BASE_LIST)
+        self.filter_remotes(text)
+
+    def on_search_commits_changed(self, text):
+        active = bool(text.strip())
+        self.table_commits.setStyleSheet(STYLE_ACTIVE_TABLE if active else STYLE_BASE_TABLE)
+        self.filter_commits(text)
+
+    def clear_search_inputs(self):
+        self.search_remotes_input.clear()
+        self.search_input.clear()
+
+    def open_file_manager(self):
+        if not self.current_repo_path or not os.path.exists(self.current_repo_path):
+            QMessageBox.warning(self, "Avviso", "Nessuna repository caricata.")
+            return
+
+        path = os.path.abspath(self.current_repo_path)
+        sys_platform = platform.system()
+
+        try:
+            if sys_platform == "Linux":
+                subprocess.Popen(["xdg-open", path])
+            elif sys_platform == "Windows":
+                os.startfile(path)
+            elif sys_platform == "Darwin":
+                subprocess.Popen(["open", path])
+            self.statusBar().showMessage(f"Aperto file manager in: {path}")
+        except Exception as e:
+            QMessageBox.critical(self, "Errore", f"Impossibile aprire il file manager:\n{e}")
+
+    def filter_remotes(self, text):
+        query = text.lower().strip()
+        for i in range(self.list_remotes.count()):
+            item = self.list_remotes.item(i)
+            item.setHidden(query not in item.text().lower())
+
     def filter_commits(self, text):
         query = text.lower().strip()
-        for row in range(self.table_commits.rowCount()):
-            commit_item = self.table_commits.item(row, 1)
-            author_item = self.table_commits.item(row, 2)
-            desc_item = self.table_commits.item(row, 3)
+        self.table_commits.setUpdatesEnabled(False)
+        try:
+            for row in range(self.table_commits.rowCount()):
+                if not query:
+                    self.table_commits.setRowHidden(row, False)
+                    continue
 
-            commit_text = commit_item.text().lower() if commit_item else ""
-            author_text = author_item.text().lower() if author_item else ""
-            desc_text = desc_item.text().lower() if desc_item else ""
+                commit_item = self.table_commits.item(row, 1)
+                author_item = self.table_commits.item(row, 2)
+                desc_item = self.table_commits.item(row, 3)
 
-            if query in commit_text or query in author_text or query in desc_text:
-                self.table_commits.setRowHidden(row, False)
-            else:
-                self.table_commits.setRowHidden(row, True)
+                commit_text = commit_item.text().lower() if commit_item is not None else ""
+                author_text = author_item.text().lower() if author_item is not None else ""
+                desc_text = desc_item.text().lower() if desc_item is not None else ""
 
-    def on_branch_selected(self, item):
+                match = (query in commit_text) or (query in author_text) or (query in desc_text)
+                self.table_commits.setRowHidden(row, not match)
+        finally:
+            self.table_commits.setUpdatesEnabled(True)
+
+    def on_branch_double_clicked(self, item):
         if not self.current_repo_path:
             return
 
-        branch_name = item.text().replace("*", "").strip()
-        
-        try:
-            subprocess.run(
-                ["git", "checkout", branch_name],
-                cwd=self.current_repo_path,
-                capture_output=True,
-                text=True,
-                check=True
-            )
-            self.statusBar().showMessage(f"Cambiato al branch: {branch_name}")
-            self.load_repository_data()
-        except subprocess.CalledProcessError as e:
-            QMessageBox.critical(self, "Errore Checkout", f"Impossibile passare al branch {branch_name}:\n{e.stderr}")
+        raw_text = item.text()
+        branch_name = raw_text.replace("(current)", "").strip()
+
+        reply = QMessageBox.question(
+            self,
+            "Conferma Cambio Branch (Checkout)",
+            f"Stai per passare al branch '{branch_name}'.\n\n"
+            f"Operazione eseguita: 'git checkout {branch_name}'\n"
+            f"Questo aggiornerà la tua working directory allo stato di questo branch.\n\n"
+            f"Vuoi procedere?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No
+        )
+
+        if reply == QMessageBox.StandardButton.Yes:
+            self.log_message(f"Cambiamento branch in corso: checkout su '{branch_name}'...")
+            try:
+                self.run_git_process(["git", "checkout", branch_name], log_output=True)
+                self.log_message(f"Checkout completato con successo sul branch: '{branch_name}'")
+                self.statusBar().showMessage(f"Cambiato al branch: {branch_name}")
+                self.load_repository_data(log_actions=True)
+            except subprocess.CalledProcessError as e:
+                self.log_message(f"Errore durante il checkout sul branch '{branch_name}'", is_error=True)
+                QMessageBox.critical(self, "Errore Checkout", f"Impossibile passare al branch {branch_name}:\n{e.stderr}")
 
     def open_clone_dialog(self):
         dialog = CloneDialog(self, config=self.config)
@@ -444,13 +577,7 @@ class CayTree(QMainWindow):
         QApplication.processEvents()
 
         try:
-            subprocess.run(
-                ["git", "clone", url, path],
-                capture_output=True,
-                text=True,
-                check=True,
-                env=env
-            )
+            self.run_git_process(["git", "clone", url, path], cwd=os.getcwd(), env=env, log_output=True)
             progress.close()
             
             repos = self.config.get("repos", [])
@@ -468,15 +595,26 @@ class CayTree(QMainWindow):
             QMessageBox.critical(self, "Errore Git Clone", f"Impossibile clonare:\n{e.stderr}")
             self.statusBar().showMessage("Errore durante il clone.")
 
-    def open_local_repository(self, path):
+    def open_local_repository(self, path, silent_init=False):
         if not os.path.exists(path) or not os.path.exists(os.path.join(path, ".git")):
             QMessageBox.critical(self, "Errore", f"Il percorso non è una repository Git valida:\n{path}")
             return
 
         self.current_repo_path = path
-        self.setWindowTitle(f"CayTree: {os.path.basename(path)} (Git)")
+        repo_name = os.path.basename(path)
+        
+        self.config["last_repo"] = path
+        save_config(self.config)
+
+        self.clear_search_inputs()
+
+        self.setWindowTitle(f"CayTree: {repo_name} (Git)")
         self.statusBar().showMessage(f"Repository caricata: {path}")
-        self.load_repository_data()
+
+        self.load_repository_data(log_actions=not silent_init)
+
+        if silent_init:
+            self.log_message(f"Repository '{repo_name}' caricata con successo.")
 
     def execute_git_pull(self):
         if not self.current_repo_path:
@@ -488,36 +626,69 @@ class CayTree(QMainWindow):
         QApplication.processEvents()
 
         try:
-            subprocess.run(
-                ["git", "pull"],
-                cwd=self.current_repo_path,
-                capture_output=True,
-                text=True,
-                check=True,
-                env=env
-            )
+            self.run_git_process(["git", "pull"], env=env, log_output=True)
             self.statusBar().showMessage("Pull completato con successo.")
-            self.load_repository_data()
+            self.load_repository_data(log_actions=True)
         except subprocess.CalledProcessError as e:
             QMessageBox.critical(self, "Errore Git Pull", f"Impossibile eseguire il pull:\n{e.stderr}")
             self.statusBar().showMessage("Errore durante il pull.")
 
-    def load_repository_data(self):
+    def execute_git_push(self):
+        if not self.current_repo_path:
+            QMessageBox.warning(self, "Avviso", "Nessuna repository caricata.")
+            return
+
+        env = self.get_git_env()
+        self.statusBar().showMessage("Pushing su remoto...")
+        QApplication.processEvents()
+
+        try:
+            self.run_git_process(["git", "push"], env=env, log_output=True)
+            self.statusBar().showMessage("Push completato con successo.")
+            self.load_repository_data(log_actions=True)
+        except subprocess.CalledProcessError as e:
+            QMessageBox.critical(self, "Errore Git Push", f"Impossibile eseguire il push:\n{e.stderr}")
+            self.statusBar().showMessage("Errore durante il push.")
+
+    def execute_git_fetch(self):
+        if not self.current_repo_path:
+            QMessageBox.warning(self, "Avviso", "Nessuna repository caricata.")
+            return
+
+        env = self.get_git_env()
+        self.statusBar().showMessage("Fetching da remoto...")
+        QApplication.processEvents()
+
+        try:
+            self.run_git_process(["git", "fetch", "--all"], env=env, log_output=True)
+            self.statusBar().showMessage("Fetch completato con successo.")
+            self.load_repository_data(log_actions=True)
+        except subprocess.CalledProcessError as e:
+            QMessageBox.critical(self, "Errore Git Fetch", f"Impossibile eseguire il fetch:\n{e.stderr}")
+            self.statusBar().showMessage("Errore durante il fetch.")
+
+    def load_repository_data(self, log_actions=True):
         if not self.current_repo_path:
             return
 
-        self.load_branches()
-        self.load_commits()
+        self.load_remotes()
+        self.load_commits(log_actions=log_actions)
 
-    def load_branches(self):
-        self.list_branches.clear()
+    def get_current_branch(self):
+        try:
+            res = self.run_git_process(["git", "rev-parse", "--abbrev-ref", "HEAD"], check=False, log_output=False)
+            if res.returncode == 0:
+                return res.stdout.strip()
+        except Exception:
+            pass
+        return ""
+
+    def load_remotes(self):
         self.list_remotes.clear()
+        current_branch = self.get_current_branch()
 
         try:
-            res = subprocess.run(
-                ["git", "branch", "-a", "--no-color"],
-                cwd=self.current_repo_path, capture_output=True, text=True, check=True
-            )
+            res = self.run_git_process(["git", "branch", "-a", "--no-color"], log_output=False)
             
             seen_branches = set()
             for line in res.stdout.splitlines():
@@ -531,37 +702,38 @@ class CayTree(QMainWindow):
                 elif clean_line.startswith("remotes/"):
                     clean_line = clean_line.split("/", 2)[-1]
 
-                if clean_line and clean_line not in seen_branches:
+                if clean_line:
                     seen_branches.add(clean_line)
-                    self.list_branches.addItem(clean_line)
 
-            res_remote = subprocess.run(
-                ["git", "remote", "-v"],
-                cwd=self.current_repo_path, capture_output=True, text=True, check=True
-            )
-            remotes = set(line.split()[0] for line in res_remote.stdout.splitlines() if line)
-            for r in remotes:
-                self.list_remotes.addItem(r)
+            sorted_branches = sorted(list(seen_branches))
+
+            for branch in sorted_branches:
+                is_current = (branch == current_branch)
+                label = f"{branch} (current)" if is_current else branch
+                
+                item = QListWidgetItem(label)
+                if is_current:
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                    item.setForeground(QColor("#4caf50"))
+                
+                self.list_remotes.addItem(item)
 
         except subprocess.CalledProcessError as e:
-            print(f"Errore caricamento branch: {e}")
+            print(f"Errore caricamento remotes: {e}")
 
-    def load_commits(self):
+    def load_commits(self, log_actions=True):
         self.table_commits.setSortingEnabled(False)
         self.table_commits.setRowCount(0)
         
-        # %at legge il timestamp UNIX (numerico) per l'ordinamento preciso
-        # %cr legge la data relativa per la visualizzazione
         git_log_cmd = [
             "git", "log", "--graph", "--all",
             "--pretty=format:SPLIT_FLAG%h|%an|%cr|%at|%s"
         ]
 
         try:
-            res = subprocess.run(
-                git_log_cmd, cwd=self.current_repo_path,
-                capture_output=True, text=True, check=True
-            )
+            res = self.run_git_process(git_log_cmd, log_output=log_actions)
             lines = res.stdout.splitlines()
 
             row = 0
@@ -581,7 +753,7 @@ class CayTree(QMainWindow):
                 author = data_fields[1]
                 date_rel = data_fields[2]
                 timestamp = int(data_fields[3]) if data_fields[3].isdigit() else 0
-                subject = data_fields[4].strip() # Applicato .strip() sulla descrizione
+                subject = data_fields[4].strip()
 
                 self.table_commits.insertRow(row)
 
@@ -593,7 +765,6 @@ class CayTree(QMainWindow):
                 self.table_commits.setItem(row, 2, QTableWidgetItem(author))
                 self.table_commits.setItem(row, 3, QTableWidgetItem(subject))
 
-                # Utilizzo della classe NumericTableWidgetItem con timestamp salvato per l'ordinamento
                 item_date = NumericTableWidgetItem(date_rel)
                 item_date.setData(Qt.ItemDataRole.UserRole, timestamp)
                 self.table_commits.setItem(row, 4, item_date)
@@ -606,6 +777,11 @@ class CayTree(QMainWindow):
         self.table_commits.setSortingEnabled(True)
         if self.search_input.text():
             self.filter_commits(self.search_input.text())
+
+    def closeEvent(self, event):
+        self.config["toolbar_area"] = self.toolBarArea(self.toolbar).value
+        save_config(self.config)
+        super().closeEvent(event)
 
 
 if __name__ == "__main__":
