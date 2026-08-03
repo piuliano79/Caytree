@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QButtonGroup, QStackedWidget, QStyledItemDelegate,
                              QProgressDialog, QMenu, QToolButton, QAbstractItemView,
                              QTextEdit)
-from PyQt6.QtGui import QAction, QPainter, QColor, QPen, QBrush, QFont
+from PyQt6.QtGui import QAction, QPainter, QColor, QPen, QBrush, QFont, QIcon, QPixmap
 from PyQt6.QtCore import Qt, QSize, QRectF
 
 CONFIG_DIR = os.path.expanduser("~/.config/caytree")
@@ -41,6 +41,37 @@ def save_config(data):
             json.dump(data, f, indent=4)
     except Exception as e:
         print(f"Errore nel salvataggio della configurazione: {e}")
+
+def generate_app_icon():
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+    # Sfondo cerchio scuro
+    painter.setBrush(QBrush(QColor("#1e1e1e")))
+    painter.setPen(QPen(QColor("#333333"), 2))
+    painter.drawEllipse(2, 2, 60, 60)
+
+    # Tronco
+    painter.setPen(QPen(QColor("#4caf50"), 3))
+    painter.drawLine(32, 50, 32, 18)
+
+    # Rami
+    painter.drawLine(32, 40, 20, 28)
+    painter.drawLine(32, 32, 44, 20)
+
+    # Nodi/Commit
+    painter.setBrush(QBrush(QColor("#007ACC")))
+    painter.setPen(QPen(Qt.GlobalColor.white, 1.5))
+    painter.drawEllipse(16, 24, 8, 8)
+    painter.drawEllipse(40, 16, 8, 8)
+
+    painter.setBrush(QBrush(QColor("#4caf50")))
+    painter.drawEllipse(28, 14, 8, 8)
+
+    painter.end()
+    return QIcon(pixmap)
 
 
 class NumericTableWidgetItem(QTableWidgetItem):
@@ -230,6 +261,9 @@ class CayTree(QMainWindow):
         self.setGeometry(100, 100, 1200, 800)
         self.setAcceptDrops(True)
 
+        app_icon = generate_app_icon()
+        self.setWindowIcon(app_icon)
+
         self.current_repo_path = None
         self.config = load_config()
 
@@ -257,7 +291,7 @@ class CayTree(QMainWindow):
         self.btn_clone_tool = QToolButton(self)
         self.btn_clone_tool.setText("Clone / Open")
         self.btn_clone_tool.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        self.btn_clone_tool.clicked.connect(self.open_clone_dialog)
+        self.btn_clone_tool.clicked.connect(self.open_local_folder_dialog)
         
         self.menu_recent_repos = QMenu(self)
         self.btn_clone_tool.setMenu(self.menu_recent_repos)
@@ -315,17 +349,47 @@ class CayTree(QMainWindow):
     def run_git_process(self, cmd, cwd=None, env=None, check=True, log_output=True):
         if cwd is None:
             cwd = self.current_repo_path
+        if env is None:
+            env = self.get_git_env()
         res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=check, env=env)
         if log_output:
             self.log_git_command(cmd, res.stdout, res.stderr)
         return res
 
+    def get_git_env(self):
+        env = os.environ.copy()
+        
+        ssh_key = self.config.get("ssh_key", "")
+        if not ssh_key or not os.path.exists(ssh_key):
+            for candidate in ["~/.ssh/id_ed25519", "~/.ssh/id_rsa"]:
+                expanded = os.path.expanduser(candidate)
+                if os.path.exists(expanded):
+                    ssh_key = expanded
+                    break
+
+        ssh_opts = "-o StrictHostKeyChecking=accept-new"
+        if ssh_key and os.path.exists(ssh_key):
+            try:
+                os.chmod(ssh_key, 0o600)
+            except Exception:
+                pass
+            env["GIT_SSH_COMMAND"] = f'ssh -i "{ssh_key}" {ssh_opts}'
+        else:
+            env["GIT_SSH_COMMAND"] = f'ssh {ssh_opts}'
+
+        return env
+
     def update_recent_repos_menu(self):
         self.menu_recent_repos.clear()
         
-        action_new_clone = QAction("+ Nuovo Clone...", self)
+        action_open_folder = QAction("📁 Apri Cartella Locale...", self)
+        action_open_folder.triggered.connect(self.open_local_folder_dialog)
+        self.menu_recent_repos.addAction(action_open_folder)
+
+        action_new_clone = QAction("🌐 Clone Repository Remota...", self)
         action_new_clone.triggered.connect(self.open_clone_dialog)
         self.menu_recent_repos.addAction(action_new_clone)
+        
         self.menu_recent_repos.addSeparator()
 
         repos = self.config.get("repos", [])
@@ -336,6 +400,19 @@ class CayTree(QMainWindow):
                     action = QAction(f"Apri: {repo_name} ({repo_path})", self)
                     action.triggered.connect(lambda checked, p=repo_path: self.open_local_repository(p))
                     self.menu_recent_repos.addAction(action)
+
+    def open_local_folder_dialog(self):
+        folder = QFileDialog.getExistingDirectory(self, "Seleziona Cartella Repository Locale")
+        if folder:
+            git_folder = os.path.join(folder, ".git")
+            if os.path.exists(git_folder):
+                self.open_local_repository(folder)
+            else:
+                QMessageBox.critical(
+                    self, 
+                    "Repository Non Valida", 
+                    f"La cartella selezionata non è gestita da Git:\n{folder}\n\nAssicurati che sia presente la cartella '.git'."
+                )
 
     def init_main_body(self):
         splitter_v = QSplitter(Qt.Orientation.Vertical)
@@ -545,20 +622,6 @@ class CayTree(QMainWindow):
 
             self.execute_git_clone(data)
 
-    def get_git_env(self):
-        env = os.environ.copy()
-        auth_type = self.config.get("last_auth_type", "https")
-
-        if auth_type == "ssh":
-            ssh_key = self.config.get("ssh_key", "")
-            if ssh_key and os.path.exists(ssh_key):
-                try:
-                    os.chmod(ssh_key, 0o600)
-                except Exception:
-                    pass
-                env["GIT_SSH_COMMAND"] = f"ssh -i \"{ssh_key}\" -o StrictHostKeyChecking=accept-new"
-        return env
-
     def execute_git_clone(self, data):
         url = data["url"]
         path = data["path"]
@@ -603,8 +666,14 @@ class CayTree(QMainWindow):
         self.current_repo_path = path
         repo_name = os.path.basename(path)
         
+        repos = self.config.get("repos", [])
+        if path not in repos:
+            repos.append(path)
+            self.config["repos"] = repos
+        
         self.config["last_repo"] = path
         save_config(self.config)
+        self.update_recent_repos_menu()
 
         self.clear_search_inputs()
 
